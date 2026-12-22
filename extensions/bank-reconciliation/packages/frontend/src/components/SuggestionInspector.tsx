@@ -53,9 +53,18 @@ export const SuggestionInspector: React.FC<Props> = ({ line, onActionSuccess }) 
   const [allocatedTextByDocEntry, setAllocatedTextByDocEntry] = useState<Record<number, string>>({});
   const [allowPaymentOnAccount, setAllowPaymentOnAccount] = useState<boolean>(false);
   const [directGlCode, setDirectGlCode] = useState<string>('622701');
+  const [bpCodeForIban, setBpCodeForIban] = useState<string>('');
+  const [saveForeignName, setSaveForeignName] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('B1_RECON_SAVE_FOREIGN_NAME') === 'true';
+    } catch {
+      return false;
+    }
+  });
 
   useEffect(() => {
     setError(null);
+    setBpCodeForIban(line.suggestions?.[0]?.cardCode ?? '');
     setManualSearch('');
     setSelectedSeries('ALL');
     setDocPage(1);
@@ -111,7 +120,7 @@ export const SuggestionInspector: React.FC<Props> = ({ line, onActionSuccess }) 
           // Keep current in-memory list
         });
     }, 300);
-    return () => clearTimeout(timer);
+return () => clearTimeout(timer);
   }, [activeTab, manualSearch, line.direction, line.glAccountCode]);
 
   const handleApproveSuggestion = async (sug: MatchSuggestion) => {
@@ -339,6 +348,32 @@ export const SuggestionInspector: React.FC<Props> = ({ line, onActionSuccess }) 
 
   const topSug = line.suggestions?.[0];
 
+  const handleSaveIbanToBp = async () => {
+    const iban = line.extracted.counterpartyIban;
+    if (!iban || !bpCodeForIban.trim()) {
+      setError('Indique o Código PN para guardar o IBAN.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.saveBpBankInfo({
+        cardCode: bpCodeForIban.trim(),
+        iban,
+        saveForeignName,
+        foreignName: line.extracted.counterpartyName,
+      });
+      const parts: string[] = [];
+      parts.push(res.ibanAdded ? `IBAN ${iban} adicionado` : `IBAN ${iban} já existia`);
+      if (res.foreignNameUpdated) parts.push('Nome Estrangeiro atualizado');
+      onActionSuccess(`PN ${res.cardCode}: ${parts.join(' • ')}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <section
       style={{
@@ -375,15 +410,6 @@ export const SuggestionInspector: React.FC<Props> = ({ line, onActionSuccess }) 
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px', whiteSpace: 'nowrap' }}>
-            {line.status !== 'RECONCILED' && topSug && Math.abs(topSug.differenceAmount) < 0.01 && (
-              <Button
-                design="Emphasized"
-                disabled={busy}
-                onClick={() => void handleApproveSuggestion(topSug)}
-              >
-                {t.reconcileSuggestionBtn} ({topSug.confidence}%)
-              </Button>
-            )}
             {line.status === 'IGNORED' || line.status === 'ERROR' ? (
               <Button design="Default" onClick={() => void handleReopen()} disabled={busy}>
                 {t.reopenBtn}
@@ -497,7 +523,7 @@ export const SuggestionInspector: React.FC<Props> = ({ line, onActionSuccess }) 
             ] as const
           ).map((tab) => {
             const active = activeTab === tab.key;
-            return (
+return (
               <button
                 key={tab.key}
                 type="button"
@@ -533,6 +559,56 @@ export const SuggestionInspector: React.FC<Props> = ({ line, onActionSuccess }) 
         {busy && (
           <div style={{ textAlign: 'center', padding: '6px' }}>
             <BusyIndicator active size="S" />
+          </div>
+        )}
+
+        {line.extracted.counterpartyIban && (
+          <div
+            style={{
+              background: '#f5f8fc',
+              border: '1px solid #d5e2f0',
+              borderRadius: '8px',
+              padding: '10px 12px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '8px',
+            }}
+          >
+            <div style={{ fontSize: '12px', fontWeight: 600, color: '#1d2d3e' }}>
+              Guardar IBAN na ficha do PN (SAP B1)
+            </div>
+            <div style={{ fontSize: '12px', color: '#556b82', fontFamily: 'monospace' }}>
+              {line.extracted.counterpartyIban}
+              {line.extracted.counterpartyName ? ` • ${line.extracted.counterpartyName}` : ''}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <Input
+                placeholder="Código PN (ex: C10025)"
+                value={bpCodeForIban}
+                onInput={(e) => setBpCodeForIban(e.target.value)}
+                style={{ width: '160px' }}
+              />
+              {line.extracted.counterpartyName && (
+                <label style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '12px', color: '#1d2d3e', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={saveForeignName}
+                    onChange={(e) => {
+                      setSaveForeignName(e.target.checked);
+                      try {
+                        localStorage.setItem('B1_RECON_SAVE_FOREIGN_NAME', String(e.target.checked));
+                      } catch {
+                        // ignore storage errors
+                      }
+                    }}
+                  />
+                  Guardar nome no Nome Estrangeiro
+                </label>
+              )}
+              <Button design="Emphasized" disabled={busy || !bpCodeForIban.trim()} onClick={() => void handleSaveIbanToBp()}>
+                Guardar IBAN no PN
+              </Button>
+            </div>
           </div>
         )}
 
@@ -757,14 +833,8 @@ export const SuggestionInspector: React.FC<Props> = ({ line, onActionSuccess }) 
                         </table>
                       )}
 
-                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                        <Button
-                          design="Emphasized"
-                          disabled={busy || Math.abs(sug.differenceAmount) > 0.01}
-                          onClick={() => void handleApproveSuggestion(sug)}
-                        >
-                          Lançar &amp; Reconciliar
-                        </Button>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', fontSize: '12px', color: '#556b82' }}>
+                        Apenas consulta — finalizar no Extracto Bancário (BSP) do SAP B1.
                       </div>
                     </div>
                   ))
@@ -928,7 +998,7 @@ export const SuggestionInspector: React.FC<Props> = ({ line, onActionSuccess }) 
                               const checked = allocatedByDocEntry[d.docEntry] !== undefined;
                               const isCreditMemo =
                                 d.docType === 'AR_CREDIT_MEMO' || d.docType === 'AP_CREDIT_MEMO';
-                              return (
+return (
                                 <tr
                                   key={`${d.docType}-${d.docEntry}`}
                                   onClick={() => {
@@ -1075,13 +1145,9 @@ export const SuggestionInspector: React.FC<Props> = ({ line, onActionSuccess }) 
                           Diferença: {formatEur(manualDiff - effectiveOnAccount)}
                         </span>
                       </div>
-                      <Button
-                        design="Emphasized"
-                        disabled={busy || !canSubmitManualInvoices}
-                        onClick={() => void handleManualInvoicesApprove()}
-                      >
-                        Criar Pagamento &amp; Reconciliar
-                      </Button>
+                      <span style={{ fontSize: '12px', color: '#556b82' }}>
+                        Finalizar pagamento no Extracto Bancário (BSP) oficial do SAP B1.
+                      </span>
                     </div>
                   </>
                 )}
@@ -1148,7 +1214,7 @@ export const SuggestionInspector: React.FC<Props> = ({ line, onActionSuccess }) 
                       <tbody>
                         {filteredJournalLines.map((je) => {
                           const amountMatches = Math.abs(je.signedAmount - line.signedAmount) < 0.01;
-                          return (
+return (
                             <tr
                               key={`${je.transId}-${je.lineId}`}
                               style={{
@@ -1185,14 +1251,8 @@ export const SuggestionInspector: React.FC<Props> = ({ line, onActionSuccess }) 
                               >
                                 {formatEur(Math.abs(je.signedAmount))}
                               </td>
-                              <td style={{ padding: '8px', textAlign: 'right', whiteSpace: 'nowrap' }}>
-                                <Button
-                                  design={amountMatches ? 'Emphasized' : 'Default'}
-                                  disabled={busy || !amountMatches}
-                                  onClick={() => void handleManualJournalReconcile(je)}
-                                >
-                                  Reconciliar
-                                </Button>
+                              <td style={{ padding: '8px', textAlign: 'right', whiteSpace: 'nowrap', fontSize: '11px', color: '#556b82' }}>
+                                {amountMatches ? 'Valor exato' : 'Diferente'}
                               </td>
                             </tr>
                           );
@@ -1253,13 +1313,9 @@ export const SuggestionInspector: React.FC<Props> = ({ line, onActionSuccess }) 
                       onInput={(e) => setDirectGlCode((e.target as unknown as { value: string }).value)}
                     />
                   </div>
-                  <Button
-                    design="Emphasized"
-                    disabled={busy || !directGlCode.trim()}
-                    onClick={() => void handleManualDirectGlReconcile()}
-                  >
-                    Lançar &amp; Reconciliar ({formatEur(line.amount)})
-                  </Button>
+                  <span style={{ fontSize: '12px', color: '#556b82' }}>
+                    Lançamento G/L feito no Extracto Bancário (BSP) oficial do SAP B1.
+                  </span>
                 </div>
               </div>
             )}

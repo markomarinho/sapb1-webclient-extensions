@@ -16,6 +16,7 @@ import { useI18n } from '../i18n';
 interface Props {
   open: boolean;
   houseBanks: HouseBankAccount[];
+  existingLinesCount?: number;
   onClose: () => void;
   onImported: (msg: string) => void;
 }
@@ -23,6 +24,7 @@ interface Props {
 export const StatementUploadDialog: React.FC<Props> = ({
   open,
   houseBanks,
+  existingLinesCount = 0,
   onClose,
   onImported,
 }) => {
@@ -31,6 +33,7 @@ export const StatementUploadDialog: React.FC<Props> = ({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<StatementPreviewResponse | null>(null);
   const [selectedBankId, setSelectedBankId] = useState<string>('AUTO');
+  const [replaceExisting, setReplaceExisting] = useState<boolean>(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -38,6 +41,7 @@ export const StatementUploadDialog: React.FC<Props> = ({
     setSelectedFile(null);
     setPreview(null);
     setSelectedBankId('AUTO');
+    setReplaceExisting(false);
     setError(null);
   };
 
@@ -70,9 +74,26 @@ export const StatementUploadDialog: React.FC<Props> = ({
     setBusy(true);
     setError(null);
     try {
-      const res = await api.importStatement(selectedFile, selectedBankId);
+      const res = await api.importStatement(selectedFile, selectedBankId, replaceExisting);
       onImported(
-        `Extrato importado: ${res.importedLinesCount} movimentos novos (${res.autoSuggestedCount} com sugestão automática elevada, ${res.skippedDuplicateCount} duplicados ignorados).`
+        `${replaceExisting ? 'Extrato substituído' : 'Extrato importado'}: ${res.importedLinesCount} movimentos novos (${res.autoSuggestedCount} com sugestão automática elevada, ${res.skippedDuplicateCount} duplicados ignorados).`
+      );
+      handleClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportDraftBsp = async () => {
+    if (!selectedFile) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.exportDraftStatement(selectedFile, selectedBankId);
+      onImported(
+        `Rascunho BSP enviado para SAP B1 (#${res.internalNumber}, ${res.status}): ${res.totalRows} linhas, ${res.matchedBpCount} com Parceiro de Negócio identificado (conta ${res.accountNumber}).`
       );
       handleClose();
     } catch (err) {
@@ -98,11 +119,24 @@ export const StatementUploadDialog: React.FC<Props> = ({
           }}
         >
           <Button
+            design="Default"
+            disabled={!preview || busy}
+            onClick={handleExportDraftBsp}
+          >
+            Exportar Rascunho BSP
+          </Button>
+          <Button
             design="Emphasized"
-            disabled={!preview || !preview.statement.balanceVerified || preview.newLinesCount === 0 || busy}
+            disabled={
+              !preview ||
+              !preview.statement.balanceVerified ||
+              (!replaceExisting && preview.newLinesCount === 0) ||
+              busy
+            }
             onClick={handleConfirmImport}
           >
-            {t.importBtnPrefix} {preview ? `(${preview.newLinesCount})` : ''}
+            {replaceExisting ? 'Substituir e Importar' : t.importBtnPrefix}{' '}
+            {preview ? `(${replaceExisting ? preview.statement.lines.length : preview.newLinesCount})` : ''}
           </Button>
           <Button design="Transparent" onClick={handleClose} disabled={busy}>
             {t.cancelBtn}
@@ -174,6 +208,30 @@ export const StatementUploadDialog: React.FC<Props> = ({
               gap: '12px',
             }}
           >
+            {existingLinesCount > 0 && (
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  background: '#fff8e6',
+                  border: '1px solid #f0d28a',
+                  borderRadius: '6px',
+                  padding: '8px 10px',
+                  fontSize: '12px',
+                  color: '#6b4e00',
+                  cursor: 'pointer',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={replaceExisting}
+                  onChange={(e) => setReplaceExisting(e.target.checked)}
+                />
+                Já existem <strong>{existingLinesCount}</strong> movimentos carregados. Marque para{' '}
+                <strong>substituir o(s) extrato(s) atual(ais)</strong> ao importar.
+              </label>
+            )}
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div>
                 <div style={{ fontSize: '12px', color: '#556b82' }}>Formato Detetado</div>

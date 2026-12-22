@@ -202,12 +202,79 @@ export const api = {
     return requestJson('/api/statements/preview', { method: 'POST', body: form });
   },
 
-  importStatement(file: File, houseBankId?: string): Promise<StatementImportResponse> {
+  importStatement(
+    file: File,
+    houseBankId?: string,
+    replaceExisting = false
+  ): Promise<StatementImportResponse> {
     if (isUsingNativeWebClientB1s()) return webClientB1sAdapter.importStatement(file, houseBankId);
     const form = new FormData();
     if (houseBankId) form.append('houseBankId', houseBankId);
+    if (replaceExisting) form.append('replaceExisting', 'true');
     form.append('file', file);
     return requestJson('/api/statements/import', { method: 'POST', body: form });
+  },
+
+  deleteStatements(houseBankId?: string): Promise<{
+    ok: boolean;
+    deletedStatements: number;
+    deletedLines: number;
+  }> {
+    const qs =
+      houseBankId && houseBankId !== 'ALL'
+        ? `?houseBankId=${encodeURIComponent(houseBankId)}`
+        : '';
+    return requestJson(`/api/statements${qs}`, { method: 'DELETE' });
+  },
+
+  exportDraftStatement(
+    file: File,
+    houseBankId?: string
+  ): Promise<{
+    ok: boolean;
+    internalNumber: number;
+    status: string;
+    totalRows: number;
+    matchedBpCount: number;
+    accountNumber: string;
+    statementNumber: string;
+  }> {
+    const form = new FormData();
+    if (houseBankId) form.append('houseBankId', houseBankId);
+    form.append('file', file);
+    return requestJson('/api/statements/export-draft', { method: 'POST', body: form });
+  },
+
+  searchBusinessPartners(search?: string): Promise<{
+    businessPartners: Array<{
+      cardCode: string;
+      cardName: string;
+      foreignName?: string;
+      cardType: 'C' | 'S' | 'L';
+      nif?: string;
+      ibans: string[];
+    }>;
+  }> {
+    const qs = search?.trim() ? `?search=${encodeURIComponent(search.trim())}` : '';
+    return requestJson(`/api/b1/business-partners${qs}`);
+  },
+
+  saveBpBankInfo(payload: {
+    cardCode: string;
+    iban: string;
+    saveForeignName?: boolean;
+    foreignName?: string;
+  }): Promise<{
+    ok: boolean;
+    cardCode: string;
+    ibanAdded: boolean;
+    foreignNameUpdated: boolean;
+  }> {
+    return requestJson('/api/b1/business-partners/save-bank-info', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
   },
 
   importSampleStatements(): Promise<{ importedLinesCount: number; skippedDuplicateCount: number }> {

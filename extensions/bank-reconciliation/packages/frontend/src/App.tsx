@@ -94,6 +94,38 @@ export const App: React.FC = () => {
     );
   }, [summary]);
 
+  const handleDeleteStatements = async () => {
+    const scopeLabel =
+      selectedBankId && selectedBankId !== 'ALL'
+        ? 'da conta selecionada'
+        : 'de todas as contas';
+    if (
+      !window.confirm(
+        `Eliminar os extratos carregados ${scopeLabel}? (Apenas remove os dados locais desta extensão; não altera o SAP B1.)`
+      )
+    ) {
+      return;
+    }
+    setBatchBusy(true);
+    try {
+      const res = await api.deleteStatements(selectedBankId);
+      setSelectedLineId(null);
+      setConfidenceFilter('ALL');
+      setBanner({
+        type: 'Positive',
+        text: `Extratos eliminados: ${res.deletedStatements} extrato(s), ${res.deletedLines} movimento(s).`,
+      });
+      await refreshAll();
+    } catch (err) {
+      setBanner({
+        type: 'Negative',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
   const handleLoadSamples = async () => {
     setBatchBusy(true);
     setBanner(null);
@@ -254,6 +286,15 @@ export const App: React.FC = () => {
             >
               {t.loadSampleBtn}
             </Button>
+            {lines.length > 0 && (
+              <Button
+                design="Transparent"
+                onClick={() => void handleDeleteStatements()}
+                disabled={batchBusy}
+              >
+                Eliminar Extratos
+              </Button>
+            )}
             <Button design="Transparent" onClick={() => setGlRulesOpen(true)}>
               {t.glRulesBtn}
             </Button>
@@ -707,27 +748,55 @@ export const App: React.FC = () => {
                 <BusyIndicator active size="M" />
               </div>
             ) : displayedLines.length === 0 ? (
-              <div style={{ padding: '44px 24px', textAlign: 'center', color: '#556b82' }}>
-                <div
-                  style={{
-                    fontSize: '15px',
-                    fontWeight: 600,
-                    marginBottom: '6px',
-                    color: '#1d2d3e',
-                  }}
-                >
-                  {t.noMovementsTitle}
-                </div>
-                <div style={{ fontSize: '13px', marginBottom: '16px' }}>{t.noMovementsDesc}</div>
-                <div style={{ display: 'flex', justifyContent: 'center', gap: '8px' }}>
-                  <Button design="Emphasized" onClick={() => setUploadOpen(true)}>
-                    {t.importStatementBtn}
+              lines.length > 0 ? (
+                <div style={{ padding: '44px 24px', textAlign: 'center', color: '#556b82' }}>
+                  <div
+                    style={{
+                      fontSize: '15px',
+                      fontWeight: 600,
+                      marginBottom: '6px',
+                      color: '#1d2d3e',
+                    }}
+                  >
+                    Sem movimentos para o filtro selecionado
+                  </div>
+                  <div style={{ fontSize: '13px', marginBottom: '16px' }}>
+                    Existem <strong>{lines.length}</strong> movimentos carregados, mas nenhum
+                    corresponde ao nível de confiança atual.
+                  </div>
+                  <Button
+                    design="Default"
+                    onClick={() => {
+                      setConfidenceFilter('ALL');
+                      setSearch('');
+                    }}
+                  >
+                    Mostrar todos ({lines.length})
                   </Button>
-                  <Button design="Default" onClick={() => void handleLoadSamples()}>
-                    {t.loadSampleBtn}
-                  </Button>
                 </div>
-              </div>
+              ) : (
+                <div style={{ padding: '44px 24px', textAlign: 'center', color: '#556b82' }}>
+                  <div
+                    style={{
+                      fontSize: '15px',
+                      fontWeight: 600,
+                      marginBottom: '6px',
+                      color: '#1d2d3e',
+                    }}
+                  >
+                    {t.noMovementsTitle}
+                  </div>
+                  <div style={{ fontSize: '13px', marginBottom: '16px' }}>{t.noMovementsDesc}</div>
+                  <div style={{ display: 'flex', justifyContent: 'center', gap: '8px' }}>
+                    <Button design="Emphasized" onClick={() => setUploadOpen(true)}>
+                      {t.importStatementBtn}
+                    </Button>
+                    <Button design="Default" onClick={() => void handleLoadSamples()}>
+                      {t.loadSampleBtn}
+                    </Button>
+                  </div>
+                </div>
+              )
             ) : (
               <div style={{ overflowX: 'auto' }}>
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
@@ -946,15 +1015,8 @@ export const App: React.FC = () => {
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <Button
-            design="Emphasized"
-            disabled={batchBusy || !summary || summary.highConfidenceReady === 0}
-            onClick={() => void handleBatchApprove()}
-          >
-            {t.reconcileAutoBtn} ({summary?.highConfidenceReady ?? 0}) | ⌄
-          </Button>
-          <Button design="Default" onClick={() => setUploadOpen(true)}>
-            {t.importStatementBtn}
+          <Button design="Emphasized" onClick={() => setUploadOpen(true)}>
+            {t.importStatementBtn} / Rascunho BSP
           </Button>
           <Button
             design="Transparent"
@@ -969,6 +1031,7 @@ export const App: React.FC = () => {
       <StatementUploadDialog
         open={uploadOpen}
         houseBanks={houseBanks}
+        existingLinesCount={lines.length}
         onClose={() => setUploadOpen(false)}
         onImported={(msg) => {
           setBanner({ type: 'Positive', text: msg });

@@ -14,7 +14,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const samplesDir = path.resolve(__dirname, '../../../samples');
 
 describe('End-to-End Ingestion, HANA Matching Engine & Crash-Safe Service Layer Workflow', () => {
-  it('imports MT940 & Norma 43 idempotently, generates ranked suggestions, and reconciles', async () => {
+  it('imports MT940 & Norma 43 idempotently, generates ranked suggestions, and blocks direct batch posting', async () => {
     const ctx = await buildApp({
       SQLITE_DB_PATH: ':memory:',
       B1_MODE: 'mock',
@@ -89,24 +89,21 @@ describe('End-to-End Ingestion, HANA Matching Engine & Crash-Safe Service Layer 
       assert.equal(bundleLine.suggestions[0].allocations?.length, 2);
       assert.ok(bundleLine.suggestions[0].confidence >= 88);
 
-      // Batch approve all high-confidence (>= 88%) matches via HTTP API
+      // Direct batch posting is disabled: users finalize in SAP B1 Bank Statement Processing
       const batchRes = await ctx.app.inject({
         method: 'POST',
         url: '/api/reconciliations/batch-approve',
         payload: { minConfidence: 88 },
       });
-      assert.equal(batchRes.statusCode, 200);
-      const batchBody = batchRes.json() as { reconciledCount: number; errors: unknown[] };
-      assert.equal(batchBody.errors.length, 0);
-      assert.equal(batchBody.reconciledCount, 6);
+      assert.equal(batchRes.statusCode, 403);
 
-      // Check dashboard summary
+      // Nothing was reconciled
       const dashRes = await ctx.app.inject({ method: 'GET', url: '/api/dashboard' });
       const dashBody = dashRes.json() as {
         summary: { reconciledCount: number; totalUnreconciled: number };
       };
-      assert.equal(dashBody.summary.reconciledCount, 6);
-      assert.equal(dashBody.summary.totalUnreconciled, 1);
+      assert.equal(dashBody.summary.reconciledCount, 0);
+      assert.equal(dashBody.summary.totalUnreconciled, 7);
     } finally {
       await ctx.app.close();
     }
@@ -287,21 +284,23 @@ describe('End-to-End Ingestion, HANA Matching Engine & Crash-Safe Service Layer 
       assert.equal(stampLine.suggestions[0].glAccountMatch?.glAccountCode, '681201');
       assert.ok(stampLine.suggestions[0].confidence >= 94);
 
-      // Approve Direct G/L Account posting on the 15.00 EUR bank fee
+      // Direct posting is disabled over HTTP; the workflow service itself still supports it
+      const feeApproval = {
+        bankLineId: feeLine.id,
+        targetType: 'DIRECT_GL_ACCOUNT' as const,
+        glAccountSelection: {
+          glAccountCode: '622701',
+          glAccountName: 'Serviços Bancários',
+        },
+      };
       const approveFeeRes = await ctx.app.inject({
         method: 'POST',
         url: '/api/reconciliations/approve',
-        payload: {
-          bankLineId: feeLine.id,
-          targetType: 'DIRECT_GL_ACCOUNT',
-          glAccountSelection: {
-            glAccountCode: '622701',
-            glAccountName: 'Serviços Bancários',
-          },
-        },
+        payload: feeApproval,
       });
-      assert.equal(approveFeeRes.statusCode, 200);
-      assert.equal(approveFeeRes.json().line.status, 'RECONCILED');
+      assert.equal(approveFeeRes.statusCode, 403);
+      const approvedFee = await ctx.workflow.approveAndReconcile(feeApproval, 'treasury.pt');
+      assert.equal(approvedFee.status, 'RECONCILED');
 
       // Ignore and then Reopen the 0.60 EUR line
       const ignoreRes = await ctx.app.inject({

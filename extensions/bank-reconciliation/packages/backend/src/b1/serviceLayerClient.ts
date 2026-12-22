@@ -52,6 +52,41 @@ export interface ExternalReconcileInput {
   journalLineId: number;
 }
 
+export interface DraftBankStatementRowInput {
+  accountNumber?: string;
+  dueDate: string;
+  bankStmtLineDate: string;
+  bankStmtDueDate: string;
+  debitAmount: number;
+  creditAmount: number;
+  currency: string;
+  reference: string;
+  details: string;
+  details2?: string;
+  externalCode?: string;
+  bpCode?: string;
+  bpName?: string;
+  ibanOfBpBankAccount?: string;
+  bpFederalTaxId?: string;
+}
+
+export interface CreateDraftBankStatementInput {
+  bankAccountKey: number;
+  statementDate: string;
+  statementNumber: string;
+  currency: string;
+  startingBalance: number;
+  endingBalance: number;
+  rows: DraftBankStatementRowInput[];
+}
+
+export interface SaveBpBankInfoInput {
+  cardCode: string;
+  iban: string;
+  saveForeignName?: boolean;
+  foreignName?: string;
+}
+
 export interface IB1ServiceLayerClient {
   testConnection(cookieHeader?: string): Promise<{
     ok: boolean;
@@ -80,6 +115,14 @@ export interface IB1ServiceLayerClient {
     input: ExternalReconcileInput,
     cookieHeader?: string
   ): Promise<void>;
+  createDraftBankStatement(
+    input: CreateDraftBankStatementInput,
+    cookieHeader?: string
+  ): Promise<{ internalNumber: number; status: string }>;
+  saveBusinessPartnerBankInfo(
+    input: SaveBpBankInfoInput,
+    cookieHeader?: string
+  ): Promise<{ cardCode: string; ibanAdded: boolean; foreignNameUpdated: boolean }>;
 }
 
 interface RawHttpResult {
@@ -415,6 +458,125 @@ export class LiveServiceLayerClient implements IB1ServiceLayerClient {
       },
     });
   }
+
+  async createDraftBankStatement(
+    input: CreateDraftBankStatementInput,
+    cookieHeader?: string
+  ): Promise<{ internalNumber: number; status: string }> {
+    const created = await this.slRequest<{ InternalNumber?: number; Status?: string }>(
+      '/BankStatementsService_AddBankStatement',
+      {
+        method: 'POST',
+        cookieHeader,
+        body: {
+          BankStatement: {
+            BankAccountKey: input.bankAccountKey,
+            StatementDate: input.statementDate,
+            StatementNumber: input.statementNumber,
+            Currency: input.currency.slice(0, 3),
+            StartingBalanceF: input.startingBalance,
+            EndingBalanceF: input.endingBalance,
+            StartingBalanceL: input.startingBalance,
+            EndingBalanceL: input.endingBalance,
+            Status: 'bssDraft',
+            BankStatementRows: input.rows.map((row) => ({
+              AccountNumber: row.accountNumber,
+              DueDate: row.dueDate,
+              BankStmtLineDate: row.bankStmtLineDate,
+              BankStmtDueDate: row.bankStmtDueDate,
+              DebitAmountFC: row.debitAmount,
+              CreditAmountFC: row.creditAmount,
+              DebitAmountLC: row.debitAmount,
+              CreditAmountLC: row.creditAmount,
+              CreditCurrency: row.currency.slice(0, 3),
+              Reference: row.reference.slice(0, 27),
+              Details: row.details.slice(0, 254),
+              Details2: row.details2 ? row.details2.slice(0, 254) : undefined,
+              ExternalCode: row.externalCode ? row.externalCode.slice(0, 30) : undefined,
+              BPCode: row.bpCode || undefined,
+              BPName: row.bpName ? row.bpName.slice(0, 100) : undefined,
+              IBANofBPBankAccount: row.ibanOfBpBankAccount
+                ? row.ibanOfBpBankAccount.slice(0, 50)
+                : undefined,
+              BPFederalTaxId: row.bpFederalTaxId ? row.bpFederalTaxId.slice(0, 32) : undefined,
+            })),
+          },
+        },
+      }
+    );
+    return {
+      internalNumber: Number(created?.InternalNumber ?? 0),
+      status: String(created?.Status ?? 'bssDraft'),
+    };
+  }
+
+  async saveBusinessPartnerBankInfo(
+    input: SaveBpBankInfoInput,
+    cookieHeader?: string
+  ): Promise<{ cardCode: string; ibanAdded: boolean; foreignNameUpdated: boolean }> {
+    const cleanIban = input.iban.replace(/\s+/g, '').toUpperCase();
+    const escapedCode = input.cardCode.replace(/'/g, "''");
+
+    const bp = await this.slRequest<{
+      CardCode: string;
+      BPBankAccounts?: Array<{
+        Country?: string;
+        BankCode?: string;
+        Branch?: string;
+        AccountNo?: string;
+        ControlKey?: string;
+        IBAN?: string;
+      }>;
+    }>(`/BusinessPartners('${escapedCode}')?$select=CardCode,BPBankAccounts`, {
+      method: 'GET',
+      cookieHeader,
+    });
+
+    const existingAccounts = Array.isArray(bp.BPBankAccounts) ? bp.BPBankAccounts : [];
+    const alreadyHasIban = existingAccounts.some(
+      (a) => (a.IBAN ?? '').replace(/\s+/g, '').toUpperCase() === cleanIban
+    );
+
+    const patchBody: Record<string, unknown> = {};
+    let ibanAdded = false;
+    let foreignNameUpdated = false;
+
+    if (!alreadyHasIban) {
+      const isPt = cleanIban.length === 25 && cleanIban.startsWith('PT') && /^\d+$/.test(cleanIban.slice(4));
+      const newEntry: Record<string, string> = isPt
+        ? {
+            Country: 'PT',
+            BankCode: cleanIban.slice(4, 8),
+            Branch: cleanIban.slice(8, 12),
+            AccountNo: cleanIban.slice(12, 23),
+            ControlKey: cleanIban.slice(23, 25),
+            IBAN: cleanIban,
+          }
+        : {
+            Country: cleanIban.slice(0, 2),
+            AccountNo: cleanIban.slice(-11),
+            IBAN: cleanIban,
+          };
+
+      patchBody.BPBankAccounts = [...existingAccounts, newEntry];
+      ibanAdded = true;
+    }
+
+    if (input.saveForeignName && input.foreignName?.trim()) {
+      patchBody.ForeignName = input.foreignName.trim().slice(0, 100);
+      foreignNameUpdated = true;
+    }
+
+    if (Object.keys(patchBody).length > 0) {
+      await this.slRequest<void>(`/BusinessPartners('${escapedCode}')`, {
+        method: 'PATCH',
+        cookieHeader,
+        body: patchBody,
+      });
+    }
+
+    return { cardCode: input.cardCode, ibanAdded, foreignNameUpdated };
+  }
 }
 
 /**
@@ -494,5 +656,21 @@ export class MockServiceLayerClient implements IB1ServiceLayerClient {
 
   async reconcileExternalBankStatement(input: ExternalReconcileInput): Promise<void> {
     this.mockHana.markMockJournalLineReconciled(input.journalTransId, input.journalLineId);
+  }
+
+  async createDraftBankStatement(
+    _input: CreateDraftBankStatementInput
+  ): Promise<{ internalNumber: number; status: string }> {
+    return { internalNumber: this.nextBankPageSeq++, status: 'bssDraft' };
+  }
+
+  async saveBusinessPartnerBankInfo(
+    input: SaveBpBankInfoInput
+  ): Promise<{ cardCode: string; ibanAdded: boolean; foreignNameUpdated: boolean }> {
+    return {
+      cardCode: input.cardCode,
+      ibanAdded: true,
+      foreignNameUpdated: Boolean(input.saveForeignName && input.foreignName?.trim()),
+    };
   }
 }

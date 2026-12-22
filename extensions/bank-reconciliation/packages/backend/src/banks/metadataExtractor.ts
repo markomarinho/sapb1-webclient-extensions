@@ -162,17 +162,25 @@ export function extractPortugueseMetadata(
     sepaEndToEndId = erefPlus[1];
   }
 
-  // 5. Counterparty Name (/ORDP/, /BENM/, ORD:, BEN:, DE:, A FAVOR DE)
+  // 5. Counterparty Name (CGD ref//NAME//IBAN//, /ORDP/, /BENM/, ORD:, BEN:, DE:, A FAVOR DE)
   let counterpartyName: string | undefined;
-  const namePatterns = [
-    /\/(?:ORDP|BENM)\/\/NAME\/([^/]+)/i,
-    /(?:ORDENANTE|BENEFICIARIO|DE|FAVOR)[:\s]+([A-ZÀ-ÿ0-9 .,&-]{4,45}?)(?=\s+(?:IBAN|PT50|NIF|FT|FAT|REF|DOC|$))/i,
-  ];
-  for (const pat of namePatterns) {
-    const nm = compact.match(pat);
-    if (nm) {
-      counterpartyName = nm[1].trim();
-      break;
+  if (compact.includes('//')) {
+    const parts = compact.split('//').map((p) => p.trim());
+    if (parts.length >= 2 && parts[1] && !isValidIban(parts[1]) && parts[1].length >= 3) {
+      counterpartyName = parts[1].slice(0, 100);
+    }
+  }
+  if (!counterpartyName) {
+    const namePatterns = [
+      /\/(?:ORDP|BENM)\/\/NAME\/([^/]+)/i,
+      /(?:ORDENANTE|BENEFICIARIO|DE|FAVOR)[:\s]+([A-ZÀ-ÿ0-9 .,&-]{4,45}?)(?=\s+(?:IBAN|PT50|NIF|FT|FAT|REF|DOC|$))/i,
+    ];
+    for (const pat of namePatterns) {
+      const nm = compact.match(pat);
+      if (nm) {
+        counterpartyName = nm[1].trim();
+        break;
+      }
     }
   }
 

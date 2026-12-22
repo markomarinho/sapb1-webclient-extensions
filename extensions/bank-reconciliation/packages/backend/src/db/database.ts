@@ -323,7 +323,10 @@ export class ReconciliationDatabase {
     }
   }
 
-  findHouseBankForStatement(parsed: ParsedBankStatement): HouseBankAccount | undefined {
+  findHouseBankForStatement(
+    parsed: ParsedBankStatement,
+    exactAccountOnly = false
+  ): HouseBankAccount | undefined {
     const banks = this.listHouseBanks();
     const cleanTargetIban = (parsed.normalizedIban ?? '').replace(/\s+/g, '').toUpperCase();
     const cleanTargetAcct = parsed.normalizedAccountNumber.replace(/\D/g, '');
@@ -334,10 +337,11 @@ export class ReconciliationDatabase {
       if (cleanTargetIban && hbIban === cleanTargetIban) {
         return hb;
       }
-      if (cleanTargetAcct && (hbIban.includes(cleanTargetAcct) || hbAcct.includes(cleanTargetAcct) || cleanTargetAcct.includes(hbAcct))) {
+      if (cleanTargetAcct && (hbIban.includes(cleanTargetAcct) || hbAcct.includes(cleanTargetAcct) || (hbAcct && cleanTargetAcct.includes(hbAcct)))) {
         return hb;
       }
     }
+    if (exactAccountOnly) return undefined;
     return (
       banks.find((b) => b.bankCode === parsed.bankCode) ??
       banks.find((b) => b.defaultFormat === parsed.format)
@@ -358,15 +362,19 @@ export class ReconciliationDatabase {
   importStatement(
     parsed: ParsedBankStatement,
     houseBank: HouseBankAccount,
-    b1User: string
+    b1User: string,
+    replaceExisting = false
   ): { statementDbId: string; importedIds: string[]; skippedDuplicates: number } {
     const now = new Date().toISOString();
     const statementDbId = `stmt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-    const existingSet = this.countExistingFingerprints(parsed.lines.map((l) => l.fingerprint));
-
     this.db.exec('BEGIN TRANSACTION');
     try {
+      // Same transaction as the inserts, so a failed import keeps the previous statements
+      if (replaceExisting) this.deleteStatementRows(b1User, houseBank.id);
+
+      const existingSet = this.countExistingFingerprints(parsed.lines.map((l) => l.fingerprint));
+
       this.db
         .prepare(
           `INSERT INTO bank_statements (
@@ -635,6 +643,56 @@ export class ReconciliationDatabase {
       details: { previousStatus: current.status, newStatus: nextStatus },
     });
     return this.getLineById(id)!;
+  }
+
+  clearStatements(
+    b1User: string,
+    houseBankId?: string
+  ): { deletedStatements: number; deletedLines: number } {
+    this.db.exec('BEGIN TRANSACTION');
+    try {
+      const res = this.deleteStatementRows(b1User, houseBankId);
+      this.db.exec('COMMIT');
+      return res;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /** Must run inside a transaction. */
+  private deleteStatementRows(
+    b1User: string,
+    houseBankId?: string
+  ): { deletedStatements: number; deletedLines: number } {
+    let deletedLines = 0;
+    let deletedStatements = 0;
+
+    if (houseBankId && houseBankId !== 'ALL') {
+      const lineRes = this.db
+        .prepare('DELETE FROM bank_statement_lines WHERE house_bank_id = ?')
+        .run(houseBankId);
+      const stmtRes = this.db
+        .prepare('DELETE FROM bank_statements WHERE house_bank_id = ?')
+        .run(houseBankId);
+      deletedLines = Number(lineRes.changes ?? 0);
+      deletedStatements = Number(stmtRes.changes ?? 0);
+    } else {
+      const lineRes = this.db.prepare('DELETE FROM bank_statement_lines').run();
+      const stmtRes = this.db.prepare('DELETE FROM bank_statements').run();
+      deletedLines = Number(lineRes.changes ?? 0);
+      deletedStatements = Number(stmtRes.changes ?? 0);
+    }
+
+    this.recordAudit(b1User, 'STATEMENTS_DELETED', {
+      details: {
+        houseBankId: houseBankId ?? 'ALL',
+        deletedStatements,
+        deletedLines,
+      },
+    });
+
+    return { deletedStatements, deletedLines };
   }
 
   private mapLineRow(r: Record<string, unknown>): StagedBankLine {

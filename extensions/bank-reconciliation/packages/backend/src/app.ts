@@ -24,6 +24,7 @@ import { StatementIngestionService } from './banks/ingestionService.js';
 import { loadConfig, type AppConfig } from './config/env.js';
 import { SecretVault } from './config/vault.js';
 import { ReconciliationDatabase } from './db/database.js';
+import { BpMatchingIndex } from './matching/bpIndex.js';
 import { ReconciliationMatchingEngine } from './matching/engine.js';
 
 export interface AppContext {
@@ -425,12 +426,14 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
     }
     const fields = filePart.fields as Record<string, { value?: string } | undefined>;
     const houseBankId = fields?.houseBankId?.value;
+    const replaceExisting = fields?.replaceExisting?.value === 'true';
     const buffer = await filePart.toBuffer();
 
     try {
       const result = ingestion.importStatement(buffer, {
         fileName: filePart.filename,
         houseBankId: houseBankId && houseBankId !== 'AUTO' ? houseBankId : undefined,
+        replaceExisting,
         b1User,
       });
 
@@ -450,6 +453,28 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
       return { ...result, autoSuggestedCount };
     } catch (err) {
       return reply.code(400).send({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.delete('/api/statements', async (req, reply) => {
+    const query = req.query as { houseBankId?: string };
+    const cookieHeader = req.headers.cookie;
+    const userHeader = req.headers['x-b1-user'] as string | undefined;
+    let b1User: string;
+    try {
+      b1User = await slClient.resolveSessionUser(cookieHeader, userHeader);
+    } catch (err) {
+      return reply.code(401).send({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    try {
+      const res = repo.clearStatements(b1User, query.houseBankId);
+      return { ok: true, ...res };
+    } catch (err) {
+      return reply.code(500).send({
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -493,139 +518,18 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
     return { importedLinesCount, skippedDuplicateCount };
   });
 
-  app.post('/api/reconciliations/approve', async (req, reply) => {
-    const parsed = ApproveSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return reply.code(400).send({ error: parsed.error.issues.map((i) => i.message).join('; ') });
-    }
-
-    const cookieHeader = req.headers.cookie;
-    const userHeader = req.headers['x-b1-user'] as string | undefined;
-    try {
-      const b1User = await slClient.resolveSessionUser(cookieHeader, userHeader);
-      const updated = await workflow.approveAndReconcile(parsed.data, b1User, cookieHeader);
-      return { line: updated };
-    } catch (err) {
-      return reply.code(422).send({
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+  app.post('/api/reconciliations/approve', async (_req, reply) => {
+    return reply.code(403).send({
+      error:
+        'Direct posting and reconciliation are disabled. Use "Exportar Rascunho BSP" and finalize inside SAP Business One Bank Statement Processing.',
+    });
   });
 
-  app.post('/api/reconciliations/batch-approve', async (req, reply) => {
-    const bodySchema = z.object({
-      houseBankId: z.string().optional(),
-      minConfidence: z.number().min(70).max(100).default(90),
+  app.post('/api/reconciliations/batch-approve', async (_req, reply) => {
+    return reply.code(403).send({
+      error:
+        'Batch posting and reconciliation are disabled. Use "Exportar Rascunho BSP" and finalize inside SAP Business One Bank Statement Processing.',
     });
-    const parsed = bodySchema.safeParse(req.body ?? {});
-    if (!parsed.success) {
-      return reply.code(400).send({ error: 'Invalid batch-approve parameters.' });
-    }
-
-    const cookieHeader = req.headers.cookie;
-    const userHeader = req.headers['x-b1-user'] as string | undefined;
-    const b1User = await slClient.resolveSessionUser(cookieHeader, userHeader);
-
-    const pending = repo.listLines({
-      houseBankId: parsed.data.houseBankId,
-      statusGroup: 'PENDING',
-    });
-    const glRules = repo.listGlRules();
-    const sugMap = await matching.generateSuggestionsForLines(pending, glRules);
-
-    let reconciledCount = 0;
-    const errors: Array<{ bankLineId: string; error: string }> = [];
-
-    const consumedDocEntries = new Set<string>();
-    const consumedJournalKeys = new Set<string>();
-
-    for (const line of pending) {
-      const top = (sugMap.get(line.id) ?? [])[0];
-      if (!top || top.confidence < parsed.data.minConfidence || Math.abs(top.differenceAmount) > 0.009) {
-        continue;
-      }
-
-      if (top.targetType === 'EXISTING_JOURNAL_ENTRY' && top.journalLine) {
-        const jeKey = `${top.journalLine.transId}:${top.journalLine.lineId}`;
-        if (consumedJournalKeys.has(jeKey)) continue;
-
-        try {
-          await workflow.approveAndReconcile(
-            {
-              bankLineId: line.id,
-              targetType: 'EXISTING_JOURNAL_ENTRY',
-              journalSelection: {
-                transId: top.journalLine.transId,
-                lineId: top.journalLine.lineId,
-              },
-            },
-            b1User,
-            cookieHeader
-          );
-          consumedJournalKeys.add(jeKey);
-          reconciledCount++;
-        } catch (err) {
-          errors.push({
-            bankLineId: line.id,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      } else if (top.targetType === 'DIRECT_GL_ACCOUNT' && top.glAccountMatch) {
-        try {
-          await workflow.approveAndReconcile(
-            {
-              bankLineId: line.id,
-              targetType: 'DIRECT_GL_ACCOUNT',
-              glAccountSelection: {
-                glAccountCode: top.glAccountMatch.glAccountCode,
-                glAccountName: top.glAccountMatch.glAccountName,
-              },
-            },
-            b1User,
-            cookieHeader
-          );
-          reconciledCount++;
-        } catch (err) {
-          errors.push({
-            bankLineId: line.id,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      } else if (top.allocations && top.allocations.length > 0 && top.cardCode) {
-        const conflict = top.allocations.some((a) =>
-          consumedDocEntries.has(`${a.docType}:${a.docEntry}`)
-        );
-        if (conflict) continue;
-
-        try {
-          await workflow.approveAndReconcile(
-            {
-              bankLineId: line.id,
-              targetType: top.targetType,
-              invoiceSelection: {
-                cardCode: top.cardCode,
-                allocations: top.allocations.map((a) => ({
-                  docType: a.docType,
-                  docEntry: a.docEntry,
-                  allocatedAmount: a.allocatedAmount,
-                })),
-              },
-            },
-            b1User,
-            cookieHeader
-          );
-          top.allocations.forEach((a) => consumedDocEntries.add(`${a.docType}:${a.docEntry}`));
-          reconciledCount++;
-        } catch (err) {
-          errors.push({
-            bankLineId: line.id,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-    }
-
-    return { reconciledCount, errors };
   });
 
   app.post('/api/reconciliations/:id/ignore', async (req, reply) => {
@@ -664,6 +568,169 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
   app.get('/api/audit-logs', async () => ({
     logs: repo.listAuditLogs(100),
   }));
+
+  // ---------------------------------------------------------------------------
+  // SAP B1 Business Partner Master Data Helper & Draft Bank Statement Export
+  // ---------------------------------------------------------------------------
+  app.get('/api/b1/business-partners', async (req) => {
+    const query = req.query as { search?: string };
+    const bps = await hanaRepo.getBusinessPartners();
+    const term = (query.search ?? '').trim().toUpperCase();
+    const filtered = term
+      ? bps.filter(
+          (bp) =>
+            bp.cardCode.toUpperCase().includes(term) ||
+            bp.cardName.toUpperCase().includes(term) ||
+            (bp.foreignName ?? '').toUpperCase().includes(term) ||
+            (bp.nif ?? '').includes(term)
+        )
+      : bps;
+    return { businessPartners: filtered.slice(0, 50) };
+  });
+
+  app.post('/api/b1/business-partners/save-bank-info', async (req, reply) => {
+    const schema = z.object({
+      cardCode: z.string().min(1),
+      iban: z.string().min(10),
+      saveForeignName: z.boolean().optional().default(false),
+      foreignName: z.string().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.issues.map((i) => i.message).join('; ') });
+    }
+    const cookieHeader = req.headers.cookie;
+    const userHeader = req.headers['x-b1-user'] as string | undefined;
+
+    try {
+      const b1User = await slClient.resolveSessionUser(cookieHeader, userHeader);
+      const result = await slClient.saveBusinessPartnerBankInfo(parsed.data, cookieHeader);
+      repo.recordAudit(b1User, 'BP_BANK_INFO_SAVED', {
+        details: {
+          cardCode: result.cardCode,
+          iban: parsed.data.iban.replace(/\s+/g, '').toUpperCase(),
+          ibanAdded: result.ibanAdded,
+          foreignNameUpdated: result.foreignNameUpdated,
+          foreignName: result.foreignNameUpdated ? parsed.data.foreignName : undefined,
+        },
+      });
+      return { ok: true, ...result };
+    } catch (err) {
+      return reply.code(422).send({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post('/api/statements/export-draft', async (req, reply) => {
+    const cookieHeader = req.headers.cookie;
+    const userHeader = req.headers['x-b1-user'] as string | undefined;
+    const b1User = await slClient.resolveSessionUser(cookieHeader, userHeader);
+
+    const filePart = await req.file();
+    if (!filePart) {
+      return reply.code(400).send({ error: 'Missing bank statement file upload.' });
+    }
+    const fields = filePart.fields as Record<string, { value?: string } | undefined>;
+    const houseBankId = fields?.houseBankId?.value;
+    const bankAccountKeyOverride = fields?.bankAccountKey?.value;
+    const buffer = await filePart.toBuffer();
+
+    try {
+      const preview = ingestion.previewStatement(buffer, filePart.filename);
+      const parsed = preview.statement;
+      const houseBank =
+        (houseBankId && houseBankId !== 'AUTO'
+          ? repo.listHouseBanks().find((h) => h.id === houseBankId)
+          : undefined) ??
+        repo.findHouseBankForStatement(parsed) ??
+        preview.matchedHouseBank;
+
+      const parsedKey = Number(
+        bankAccountKeyOverride || (houseBank?.id ?? '').replace(/^hb-/, '')
+      );
+      const bankAccountKey = Number.isFinite(parsedKey) && parsedKey > 0 ? parsedKey : 1;
+
+      const bps = await hanaRepo.getBusinessPartners();
+      const bpIndex = new BpMatchingIndex(bps);
+
+      const cleanIban = (parsed.normalizedIban ?? '').replace(/\s+/g, '').toUpperCase();
+      const shortAccountNumber =
+        cleanIban.length === 25 && cleanIban.startsWith('PT')
+          ? cleanIban.slice(12, 23)
+          : houseBank?.accountNumber || parsed.normalizedAccountNumber;
+
+      let matchedBpCount = 0;
+      const enrichedRows = parsed.lines.map((line) => {
+        const bpMatch = bpIndex.match({
+          counterpartyIban: line.extracted.counterpartyIban,
+          counterpartyNif: line.extracted.counterpartyNif,
+          counterpartyName: line.extracted.counterpartyName,
+          direction: line.direction,
+        });
+        if (bpMatch) matchedBpCount++;
+        return {
+          lineNumber: line.lineNumber,
+          accountNumber: shortAccountNumber,
+          dueDate: line.bookingDate,
+          bankStmtLineDate: line.bookingDate,
+          bankStmtDueDate: line.valueDate,
+          debitAmount: line.direction === 'DEBIT' ? line.amount : 0,
+          creditAmount: line.direction === 'CREDIT' ? line.amount : 0,
+          currency: line.currency,
+          reference: (line.bankReference || line.customerReference).slice(0, 27),
+          details: line.description.slice(0, 254),
+          details2: line.customerReference ? line.customerReference.slice(0, 254) : undefined,
+          externalCode: line.transactionCode.slice(0, 30),
+          bpCode: bpMatch?.cardCode,
+          bpName: (bpMatch?.cardName || line.extracted.counterpartyName || '').slice(0, 100) || undefined,
+          ibanOfBpBankAccount: line.extracted.counterpartyIban?.slice(0, 50),
+          bpFederalTaxId: line.extracted.counterpartyNif?.slice(0, 32),
+          matchConfidence: bpMatch?.confidence ?? 0,
+          matchMethod: bpMatch?.method ?? null,
+        };
+      });
+
+      const slResult = await slClient.createDraftBankStatement(
+        {
+          bankAccountKey,
+          statementDate: parsed.periodEnd,
+          statementNumber: parsed.statementId.split('/')[0] || parsed.periodEnd,
+          currency: parsed.currency,
+          startingBalance: parsed.openingBalance,
+          endingBalance: parsed.closingBalance,
+          rows: enrichedRows,
+        },
+        cookieHeader
+      );
+
+      repo.recordAudit(b1User, 'DRAFT_BSP_EXPORTED', {
+        details: {
+          fileName: filePart.filename,
+          internalNumber: slResult.internalNumber,
+          status: slResult.status,
+          totalRows: enrichedRows.length,
+          matchedBpCount,
+          bankAccountKey,
+        },
+      });
+
+      return {
+        ok: true,
+        internalNumber: slResult.internalNumber,
+        status: slResult.status,
+        totalRows: enrichedRows.length,
+        matchedBpCount,
+        accountNumber: shortAccountNumber,
+        statementNumber: parsed.statementId.split('/')[0] || parsed.periodEnd,
+        rows: enrichedRows,
+      };
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
 
   // Serve built React Frontend directly when packages/frontend/dist is present
   const distCandidates = [

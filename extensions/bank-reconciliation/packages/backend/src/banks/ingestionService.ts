@@ -76,6 +76,8 @@ export class StatementIngestionService {
       explicitFormat?: StatementFormat;
       houseBankId?: string;
       allowUnbalanced?: boolean;
+      /** Replace the statements already stored for the resolved house bank (atomic with the import). */
+      replaceExisting?: boolean;
       b1User: string;
     }
   ): StatementImportResponse {
@@ -90,7 +92,8 @@ export class StatementIngestionService {
     const houseBanks = this.repo.listHouseBanks();
     const houseBank =
       (opts.houseBankId ? houseBanks.find((hb) => hb.id === opts.houseBankId) : undefined) ??
-      this.repo.findHouseBankForStatement(statement);
+      // Replacing deletes data, so never guess the account from the bank code or file format
+      this.repo.findHouseBankForStatement(statement, opts.replaceExisting);
 
     if (!houseBank) {
       throw new Error(`No SAP B1 House Bank configured for statement account ${statement.accountIdentifier}.`);
@@ -99,7 +102,8 @@ export class StatementIngestionService {
     const { statementDbId, importedIds, skippedDuplicates } = this.repo.importStatement(
       statement,
       houseBank,
-      opts.b1User
+      opts.b1User,
+      opts.replaceExisting
     );
 
     return {

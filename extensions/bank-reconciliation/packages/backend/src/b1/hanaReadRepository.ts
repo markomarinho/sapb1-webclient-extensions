@@ -7,6 +7,15 @@ import type {
 } from '@b1-recon/shared';
 import type { AppConfig } from '../config/env.js';
 
+export interface B1BusinessPartnerRecord {
+  cardCode: string;
+  cardName: string;
+  foreignName?: string;
+  cardType: 'C' | 'S' | 'L';
+  nif?: string;
+  ibans: string[];
+}
+
 export interface IB1ReadRepository {
   testConnection(): Promise<{
     ok: boolean;
@@ -16,6 +25,7 @@ export interface IB1ReadRepository {
     openDocumentsCount: number;
   }>;
   getHouseBanks(): Promise<HouseBankAccount[]>;
+  getBusinessPartners(): Promise<B1BusinessPartnerRecord[]>;
   getOpenDocuments(direction: 'CREDIT' | 'DEBIT'): Promise<B1OpenDocument[]>;
   getUnreconciledJournalLines(glAccountCode: string): Promise<B1UnreconciledJournalLine[]>;
   getAllOpenDocuments(): Promise<B1OpenDocument[]>;
@@ -139,6 +149,41 @@ export class LiveHanaReadRepository implements IB1ReadRepository {
         defaultFormat: 'MT940',
       };
     });
+  }
+
+  async getBusinessPartners(): Promise<B1BusinessPartnerRecord[]> {
+    const sql = `
+      WITH bp_ibans AS (
+        SELECT
+          "CardCode",
+          STRING_AGG(REPLACE("IBAN", ' ', ''), ',') AS "IbansCsv"
+        FROM "${this.schema}"."OCRB"
+        WHERE "IBAN" IS NOT NULL AND LENGTH(TRIM("IBAN")) > 0
+        GROUP BY "CardCode"
+      )
+      SELECT
+        BP."CardCode",
+        BP."CardName",
+        COALESCE(BP."CardFName", '') AS "ForeignName",
+        BP."CardType",
+        COALESCE(BP."LicTradNum", '') AS "Nif",
+        COALESCE(IB."IbansCsv", '') AS "IbansCsv"
+      FROM "${this.schema}"."OCRD" BP
+      LEFT JOIN bp_ibans IB ON BP."CardCode" = IB."CardCode"
+      WHERE BP."validFor" = 'Y'
+    `;
+    const rows = await this.queryHana<Record<string, unknown>>(sql);
+    return rows.map((r) => ({
+      cardCode: String(r.CardCode),
+      cardName: String(r.CardName ?? ''),
+      foreignName: String(r.ForeignName ?? '').trim() || undefined,
+      cardType: (String(r.CardType ?? 'C') as 'C' | 'S' | 'L'),
+      nif: String(r.Nif ?? '').replace(/^PT/i, '').trim() || undefined,
+      ibans: String(r.IbansCsv ?? '')
+        .split(',')
+        .map((s) => s.replace(/\s+/g, '').toUpperCase())
+        .filter(Boolean),
+    }));
   }
 
   async getOpenDocuments(direction: 'CREDIT' | 'DEBIT'): Promise<B1OpenDocument[]> {
@@ -518,6 +563,39 @@ export class MockHanaReadRepository implements IB1ReadRepository {
     const allowed: B1DocumentType[] =
       direction === 'CREDIT' ? ['AR_INVOICE', 'AR_CREDIT_MEMO'] : ['AP_INVOICE', 'AP_CREDIT_MEMO'];
     return this.openDocs.filter((d) => allowed.includes(d.docType) && Math.abs(d.openAmount) > 0.009);
+  }
+
+  async getBusinessPartners(): Promise<B1BusinessPartnerRecord[]> {
+    const byCode = new Map<string, B1BusinessPartnerRecord>();
+    for (const d of this.openDocs) {
+      const existing = byCode.get(d.cardCode);
+      const cardType: 'C' | 'S' = d.docType.startsWith('AR_') ? 'C' : 'S';
+      if (existing) {
+        for (const ib of d.bpIbans) {
+          const clean = ib.replace(/\s+/g, '').toUpperCase();
+          if (clean && !existing.ibans.includes(clean)) existing.ibans.push(clean);
+        }
+      } else {
+        byCode.set(d.cardCode, {
+          cardCode: d.cardCode,
+          cardName: d.cardName,
+          cardType,
+          nif: d.nif,
+          ibans: d.bpIbans.map((ib) => ib.replace(/\s+/g, '').toUpperCase()).filter(Boolean),
+        });
+      }
+    }
+    for (const j of this.unreconciledJournalLines) {
+      if (!j.cardCode || byCode.has(j.cardCode)) continue;
+      byCode.set(j.cardCode, {
+        cardCode: j.cardCode,
+        cardName: j.cardName ?? j.cardCode,
+        cardType: j.signedAmount >= 0 ? 'C' : 'S',
+        nif: j.nif,
+        ibans: [],
+      });
+    }
+    return Array.from(byCode.values());
   }
 
   async getAllOpenDocuments(): Promise<B1OpenDocument[]> {
