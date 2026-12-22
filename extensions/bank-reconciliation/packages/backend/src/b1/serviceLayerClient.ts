@@ -182,7 +182,8 @@ function executeNodeHttpRequest(
 /**
  * Live SAP Business One Service Layer Client.
  * Supports on-premise self-signed certificates (B1_REJECT_UNAUTHORIZED_TLS=false),
- * Web Client B1SESSION cookie forwarding, and fallback technical user login.
+ * Web Client session cookie forwarding, and technical user login for connection tests
+ * (and for writes only when B1_ALLOW_SESSIONLESS_WRITES=true).
  */
 export class LiveServiceLayerClient implements IB1ServiceLayerClient {
   private readonly baseUrl: string;
@@ -193,8 +194,24 @@ export class LiveServiceLayerClient implements IB1ServiceLayerClient {
     this.baseUrl = config.B1_SERVICE_LAYER_URL.replace(/\/+$/, '');
   }
 
+  /** True for a Web Client gateway `SESSION` cookie or a Service Layer `B1SESSION` cookie. */
+  private isUserSession(cookieHeader?: string): cookieHeader is string {
+    return Boolean(cookieHeader && /(?:^|;\s*)(?:B1)?SESSION=/.test(cookieHeader));
+  }
+
+  /** Browsers only hold the gateway `SESSION` cookie, which the Service Layer itself does not know. */
+  private baseUrlFor(cookieHeader?: string): string {
+    if (!this.isUserSession(cookieHeader) || /(?:^|;\s*)B1SESSION=/.test(cookieHeader)) {
+      return this.baseUrl;
+    }
+    if (!this.config.B1_WEBCLIENT_URL) {
+      throw new Error('B1_WEBCLIENT_URL must be configured to verify SAP B1 Web Client sessions.');
+    }
+    return `${this.config.B1_WEBCLIENT_URL.replace(/\/+$/, '')}/b1s/v1`;
+  }
+
   private async getAuthCookie(forwardedCookie?: string): Promise<string> {
-    if (forwardedCookie && forwardedCookie.includes('B1SESSION=')) {
+    if (this.isUserSession(forwardedCookie)) {
       return forwardedCookie;
     }
 
@@ -238,7 +255,7 @@ export class LiveServiceLayerClient implements IB1ServiceLayerClient {
     const cookie = await this.getAuthCookie(options.cookieHeader);
     const payload = options.body !== undefined ? JSON.stringify(options.body) : undefined;
 
-    const res = await executeNodeHttpRequest(`${this.baseUrl}${endpoint}`, {
+    const res = await executeNodeHttpRequest(`${this.baseUrlFor(options.cookieHeader)}${endpoint}`, {
       method: options.method,
       headers: {
         'Content-Type': 'application/json',
@@ -268,7 +285,13 @@ export class LiveServiceLayerClient implements IB1ServiceLayerClient {
   }> {
     const start = Date.now();
     this.cachedTechCookie = null; // Force fresh verification
-    const user = await this.resolveSessionUser(cookieHeader);
+    let user: string;
+    if (this.isUserSession(cookieHeader)) {
+      user = await this.resolveSessionUser(cookieHeader);
+    } else {
+      await this.getAuthCookie();
+      user = this.config.B1_TECH_USER || 'b1-tech-user';
+    }
     return {
       ok: true,
       latencyMs: Date.now() - start,
@@ -278,12 +301,16 @@ export class LiveServiceLayerClient implements IB1ServiceLayerClient {
   }
 
   async resolveSessionUser(cookieHeader?: string, userHeader?: string): Promise<string> {
-    if (cookieHeader && cookieHeader.includes('B1SESSION=')) {
+    if (this.isUserSession(cookieHeader)) {
       const userObj = await this.slRequest<{ UserCode?: string }>(
         '/UsersService_GetCurrentUser',
         { method: 'POST', body: {}, cookieHeader }
       );
-      return userObj?.UserCode ?? userHeader ?? 'b1-webclient-user';
+      if (!userObj?.UserCode) throw new Error('Sessão SAP B1 inválida ou expirada.');
+      return userObj.UserCode;
+    }
+    if (!this.config.B1_ALLOW_SESSIONLESS_WRITES) {
+      throw new Error('Sessão SAP B1 não encontrada. Abra a extensão a partir do Web Client.');
     }
     await this.getAuthCookie(cookieHeader);
     return userHeader || this.config.B1_TECH_USER || 'b1-tech-user';

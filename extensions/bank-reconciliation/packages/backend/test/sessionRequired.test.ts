@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { after, before, describe, it } from 'node:test';
+import { buildApp } from '../src/app.js';
+import type { AppConfig } from '../src/config/env.js';
+
+const RULE = { name: 'Fees', direction: 'DEBIT', keywordsPattern: 'FEE', glAccountCode: '622701', glAccountName: 'Fees' };
+
+/** Fake SAP endpoint: accepts one cookie for GetCurrentUser and any technical login. */
+async function fakeSap(validCookie: string) {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/b1s/v1/Login') {
+      res.setHeader('set-cookie', 'B1SESSION=tech').end('{}');
+    } else if (req.url === '/b1s/v1/UsersService_GetCurrentUser' && req.headers.cookie === validCookie) {
+      res.end(JSON.stringify({ UserCode: 'maria' }));
+    } else {
+      res.statusCode = 401;
+      res.end('{}');
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return { server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+}
+
+describe('Writes require a verified SAP B1 session in live mode', () => {
+  let sl: Awaited<ReturnType<typeof fakeSap>>;
+  let webClient: Awaited<ReturnType<typeof fakeSap>>;
+
+  before(async () => {
+    sl = await fakeSap('B1SESSION=good');
+    webClient = await fakeSap('SESSION=good');
+  });
+  after(() => {
+    sl.server.close();
+    webClient.server.close();
+  });
+
+  const live = (extra: Partial<AppConfig> = {}) =>
+    buildApp({
+      B1_MODE: 'live',
+      SQLITE_DB_PATH: ':memory:',
+      B1_SERVICE_LAYER_URL: `${sl.url}/b1s/v1`,
+      B1_WEBCLIENT_URL: webClient.url,
+      B1_TECH_USER: 'tech',
+      B1_TECH_PASSWORD: 'x',
+      B1_ALLOW_SESSIONLESS_WRITES: false,
+      ...extra,
+    });
+
+  it('rejects every write route without a session, even with a technical user configured', async () => {
+    const ctx = await live();
+    try {
+      const routes = [
+        ['POST', '/api/settings/connection'],
+        ['POST', '/api/gl-rules'],
+        ['DELETE', '/api/gl-rules/x'],
+        ['POST', '/api/statements/import'],
+        ['DELETE', '/api/statements'],
+        ['POST', '/api/statements/import-samples'],
+        ['POST', '/api/statements/export-draft'],
+        ['POST', '/api/reconciliations/x/ignore'],
+        ['POST', '/api/reconciliations/x/reopen'],
+        ['POST', '/api/b1/business-partners/save-bank-info'],
+      ] as const;
+      for (const [method, url] of routes) {
+        for (const cookie of [undefined, 'B1SESSION=forged', 'SESSION=forged', 'XB1SESSION=good']) {
+          const res = await ctx.app.inject({
+            method,
+            url,
+            headers: { 'x-b1-user': 'manager', ...(cookie ? { cookie } : {}) },
+          });
+          assert.equal(res.statusCode, 401, `${method} ${url} with ${cookie}`);
+        }
+      }
+    } finally {
+      await ctx.app.close();
+    }
+  });
+
+  it('accepts Web Client and Service Layer sessions and audits the real user', async () => {
+    const ctx = await live();
+    try {
+      for (const cookie of ['SESSION=good', 'B1SESSION=good']) {
+        const res = await ctx.app.inject({
+          method: 'POST',
+          url: '/api/gl-rules',
+          headers: { cookie, 'x-b1-user': 'someone-else' },
+          payload: RULE,
+        });
+        assert.equal(res.statusCode, 200, cookie);
+        assert.equal(ctx.repo.listAuditLogs(1)[0].b1User, 'maria');
+      }
+    } finally {
+      await ctx.app.close();
+    }
+  });
+
+  it('allows sessionless writes only when explicitly enabled', async () => {
+    const ctx = await live({ B1_ALLOW_SESSIONLESS_WRITES: true });
+    try {
+      const res = await ctx.app.inject({ method: 'POST', url: '/api/gl-rules', payload: RULE });
+      assert.equal(res.statusCode, 200);
+    } finally {
+      await ctx.app.close();
+    }
+  });
+});

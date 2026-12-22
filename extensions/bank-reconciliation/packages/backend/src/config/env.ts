@@ -55,6 +55,13 @@ const EnvSchema = z.object({
     .string()
     .transform((v) => v !== 'false')
     .default('true'),
+  // Browsers only hold the Web Client gateway SESSION cookie; it is verified through <B1_WEBCLIENT_URL>/b1s/v1
+  B1_WEBCLIENT_URL: z.string().default(''),
+  // Lets requests without a SAP session write as B1_TECH_USER. Never enable on a reachable network.
+  B1_ALLOW_SESSIONLESS_WRITES: z
+    .string()
+    .transform((v) => v === 'true')
+    .default('false'),
   B1_TECH_USER: z.string().optional(),
   B1_TECH_PASSWORD: z.string().optional(),
 });

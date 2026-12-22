@@ -27,6 +27,16 @@ import { ReconciliationDatabase } from './db/database.js';
 import { BpMatchingIndex } from './matching/bpIndex.js';
 import { ReconciliationMatchingEngine } from './matching/engine.js';
 
+declare module 'fastify' {
+  interface FastifyRequest {
+    /** SAP B1 user verified by the session hook (empty on routes that do not require a session). */
+    b1User: string;
+  }
+}
+
+/** Non-GET routes that change nothing and therefore work without a SAP session. */
+const SESSIONLESS_ROUTES = new Set(['/api/statements/preview', '/api/settings/test-connection']);
+
 export interface AppContext {
   app: FastifyInstance;
   config: AppConfig;
@@ -171,6 +181,22 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
     },
   });
 
+  // Every write needs a verified SAP B1 session. New write routes are covered automatically.
+  app.decorateRequest('b1User', '');
+  app.addHook('onRequest', async (req, reply) => {
+    const route = req.routeOptions.url ?? '';
+    if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) || !route.startsWith('/api/')) return;
+    if (SESSIONLESS_ROUTES.has(route)) return;
+    try {
+      req.b1User = await slClient.resolveSessionUser(
+        req.headers.cookie,
+        req.headers['x-b1-user'] as string | undefined
+      );
+    } catch (err) {
+      return reply.code(401).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   app.get('/api/health', async () => ({
     ok: true,
     mode: config.B1_MODE,
@@ -240,7 +266,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
     );
 
     rebuildProviders();
-    repo.recordAudit('admin', 'CONNECTION_CONFIG_UPDATED', {
+    repo.recordAudit(req.b1User, 'CONNECTION_CONFIG_UPDATED', {
       details: {
         mode: config.B1_MODE,
         hanaHost: config.HANA_HOST,
@@ -376,9 +402,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
     if (!parsed.success) {
       return reply.code(400).send({ error: parsed.error.issues.map((i) => i.message).join('; ') });
     }
-    const cookieHeader = req.headers.cookie;
-    const userHeader = req.headers['x-b1-user'] as string | undefined;
-    const b1User = await slClient.resolveSessionUser(cookieHeader, userHeader);
+    const b1User = req.b1User;
 
     const rule = repo.upsertGlRule({
       ...parsed.data,
@@ -390,9 +414,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
 
   app.delete('/api/gl-rules/:id', async (req) => {
     const params = req.params as { id: string };
-    const cookieHeader = req.headers.cookie;
-    const userHeader = req.headers['x-b1-user'] as string | undefined;
-    const b1User = await slClient.resolveSessionUser(cookieHeader, userHeader);
+    const b1User = req.b1User;
 
     repo.deleteGlRule(params.id);
     repo.recordAudit(b1User, 'GL_RULE_DELETED', { details: { ruleId: params.id } });
@@ -416,9 +438,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
   });
 
   app.post('/api/statements/import', async (req, reply) => {
-    const cookieHeader = req.headers.cookie;
-    const userHeader = req.headers['x-b1-user'] as string | undefined;
-    const b1User = await slClient.resolveSessionUser(cookieHeader, userHeader);
+    const b1User = req.b1User;
 
     const filePart = await req.file();
     if (!filePart) {
@@ -460,16 +480,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
 
   app.delete('/api/statements', async (req, reply) => {
     const query = req.query as { houseBankId?: string };
-    const cookieHeader = req.headers.cookie;
-    const userHeader = req.headers['x-b1-user'] as string | undefined;
-    let b1User: string;
-    try {
-      b1User = await slClient.resolveSessionUser(cookieHeader, userHeader);
-    } catch (err) {
-      return reply.code(401).send({
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+    const b1User = req.b1User;
     try {
       const res = repo.clearStatements(b1User, query.houseBankId);
       return { ok: true, ...res };
@@ -481,9 +492,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
   });
 
   app.post('/api/statements/import-samples', async (req, reply) => {
-    const cookieHeader = req.headers.cookie;
-    const userHeader = req.headers['x-b1-user'] as string | undefined;
-    const b1User = await slClient.resolveSessionUser(cookieHeader, userHeader);
+    const b1User = req.b1User;
 
     const candidates = [
       path.resolve(process.cwd(), 'samples'),
@@ -535,11 +544,9 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
   app.post('/api/reconciliations/:id/ignore', async (req, reply) => {
     const params = req.params as { id: string };
     const body = (req.body ?? {}) as { reason?: string };
-    const cookieHeader = req.headers.cookie;
-    const userHeader = req.headers['x-b1-user'] as string | undefined;
 
     try {
-      const b1User = await slClient.resolveSessionUser(cookieHeader, userHeader);
+      const b1User = req.b1User;
       const updated = workflow.markLineIgnored(params.id, b1User, body.reason);
       return { line: updated };
     } catch (err) {
@@ -551,11 +558,9 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
 
   app.post('/api/reconciliations/:id/reopen', async (req, reply) => {
     const params = req.params as { id: string };
-    const cookieHeader = req.headers.cookie;
-    const userHeader = req.headers['x-b1-user'] as string | undefined;
 
     try {
-      const b1User = await slClient.resolveSessionUser(cookieHeader, userHeader);
+      const b1User = req.b1User;
       const updated = workflow.reopenLine(params.id, b1User);
       return { line: updated };
     } catch (err) {
@@ -600,10 +605,9 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
       return reply.code(400).send({ error: parsed.error.issues.map((i) => i.message).join('; ') });
     }
     const cookieHeader = req.headers.cookie;
-    const userHeader = req.headers['x-b1-user'] as string | undefined;
 
     try {
-      const b1User = await slClient.resolveSessionUser(cookieHeader, userHeader);
+      const b1User = req.b1User;
       const result = await slClient.saveBusinessPartnerBankInfo(parsed.data, cookieHeader);
       repo.recordAudit(b1User, 'BP_BANK_INFO_SAVED', {
         details: {
@@ -624,8 +628,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
 
   app.post('/api/statements/export-draft', async (req, reply) => {
     const cookieHeader = req.headers.cookie;
-    const userHeader = req.headers['x-b1-user'] as string | undefined;
-    const b1User = await slClient.resolveSessionUser(cookieHeader, userHeader);
+    const b1User = req.b1User;
 
     const filePart = await req.file();
     if (!filePart) {
