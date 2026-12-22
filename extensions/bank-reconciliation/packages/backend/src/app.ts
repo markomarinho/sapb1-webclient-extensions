@@ -34,8 +34,8 @@ declare module 'fastify' {
   }
 }
 
-/** Non-GET routes that change nothing and therefore work without a SAP session. */
-const SESSIONLESS_ROUTES = new Set(['/api/statements/preview', '/api/settings/test-connection']);
+/** How long a verified session is trusted for reads. Writes always verify it again. */
+const READ_SESSION_TTL_MS = 60_000;
 
 export interface AppContext {
   app: FastifyInstance;
@@ -156,7 +156,10 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
   let matching = new ReconciliationMatchingEngine(hanaRepo);
   let workflow = new ReconciliationWorkflowService(repo, slClient);
 
+  const verifiedReadSessions = new Map<string, { b1User: string; expiresAt: number }>();
+
   const rebuildProviders = () => {
+    verifiedReadSessions.clear();
     if (config.B1_MODE === 'live') {
       hanaRepo = new LiveHanaReadRepository(config);
       slClient = new LiveServiceLayerClient(config);
@@ -181,17 +184,35 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
     },
   });
 
-  // Every write needs a verified SAP B1 session. New write routes are covered automatically.
+  // Every API route except the health check needs a verified SAP B1 session, including new ones.
   app.decorateRequest('b1User', '');
   app.addHook('onRequest', async (req, reply) => {
     const route = req.routeOptions.url ?? '';
-    if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) || !route.startsWith('/api/')) return;
-    if (SESSIONLESS_ROUTES.has(route)) return;
+    if (!route.startsWith('/api/') || route === '/api/health') return;
+    const cookieHeader = req.headers.cookie;
+    const isRead = req.method === 'GET' || req.method === 'HEAD';
+    const now = Date.now();
+    if (isRead && cookieHeader) {
+      const cached = verifiedReadSessions.get(cookieHeader);
+      if (cached && cached.expiresAt > now) {
+        req.b1User = cached.b1User;
+        return;
+      }
+    }
     try {
       req.b1User = await slClient.resolveSessionUser(
-        req.headers.cookie,
+        cookieHeader,
         req.headers['x-b1-user'] as string | undefined
       );
+      if (isRead && cookieHeader) {
+        for (const [key, entry] of verifiedReadSessions) {
+          if (entry.expiresAt <= now) verifiedReadSessions.delete(key);
+        }
+        verifiedReadSessions.set(cookieHeader, {
+          b1User: req.b1User,
+          expiresAt: now + READ_SESSION_TTL_MS,
+        });
+      }
     } catch (err) {
       return reply.code(401).send({ error: err instanceof Error ? err.message : String(err) });
     }

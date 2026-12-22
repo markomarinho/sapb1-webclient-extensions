@@ -48,12 +48,12 @@ Open `http://localhost:5173` and click **"Carregar Exemplos (MT940 + Norma 43)"*
    ```
    Upload `extensions/bank-reconciliation/mta_archives/Bank-Reconciliation_<version>.mtar` in **SAP Business One Extension Manager** (`https://<b1-server>:40000/ExtensionManager`) and assign it to your company database.
 
-## Sessions and write access
+## Sessions and access
 
-With `B1_MODE=live`, every backend request that changes something needs a valid SAP B1 session, and is otherwise refused with 401. The user recorded in the audit log is the one SAP returns for that session.
+With `B1_MODE=live`, every backend API request except `/api/health` needs a valid SAP B1 session, and is otherwise refused with 401. Reads trust a verified session for up to 60 seconds; writes check it every time. The user recorded in the audit log is the one SAP returns for that session.
 
-- **Web Client users:** the browser holds the Web Client `SESSION` cookie, which is verified through `B1_WEBCLIENT_URL/b1s/v1`. Set `B1_WEBCLIENT_URL`, and serve the backend from the same host as the Web Client so the browser sends the cookie.
+- **Web Client users:** the browser holds the Web Client `SESSION` cookie, which is verified through `B1_WEBCLIENT_URL/b1s/v1`. Set `B1_WEBCLIENT_URL`, and serve the backend from the same host as the Web Client so the browser sends the cookie. The shared proxy in `../delivery-to-invoice/proxy/nginx.conf` serves it at `https://<host>/recon`; open the extension once with `?apiUrl=https://<host>/recon`.
 - **Service Layer clients:** a `B1SESSION` cookie is verified directly against `B1_SERVICE_LAYER_URL`.
-- **Without a session:** `B1_ALLOW_SESSIONLESS_WRITES=true` lets requests write as `B1_TECH_USER`. Use it only for local standalone use, or temporarily to repair a wrong connection setting.
+- **Without a session:** `B1_ALLOW_SESSIONLESS_ACCESS=true` lets requests read and write as `B1_TECH_USER`. Use it only for local standalone use, or temporarily to repair a wrong connection setting.
 
 In mock mode there are no sessions, so do the initial connection setup before exposing the backend on the network.

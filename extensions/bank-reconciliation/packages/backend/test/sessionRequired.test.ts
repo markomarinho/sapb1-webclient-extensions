@@ -23,7 +23,7 @@ async function fakeSap(validCookie: string) {
   return { server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
 }
 
-describe('Writes require a verified SAP B1 session in live mode', () => {
+describe('The API requires a verified SAP B1 session in live mode', () => {
   let sl: Awaited<ReturnType<typeof fakeSap>>;
   let webClient: Awaited<ReturnType<typeof fakeSap>>;
 
@@ -44,14 +44,23 @@ describe('Writes require a verified SAP B1 session in live mode', () => {
       B1_WEBCLIENT_URL: webClient.url,
       B1_TECH_USER: 'tech',
       B1_TECH_PASSWORD: 'x',
-      B1_ALLOW_SESSIONLESS_WRITES: false,
+      B1_ALLOW_SESSIONLESS_ACCESS: false,
       ...extra,
     });
 
-  it('rejects every write route without a session, even with a technical user configured', async () => {
+  it('rejects every route without a session, even with a technical user configured', async () => {
     const ctx = await live();
     try {
       const routes = [
+        ['GET', '/api/settings/connection'],
+        ['GET', '/api/dashboard'],
+        ['GET', '/api/lines'],
+        ['GET', '/api/b1/candidates'],
+        ['GET', '/api/b1/business-partners'],
+        ['GET', '/api/gl-rules'],
+        ['GET', '/api/audit-logs'],
+        ['POST', '/api/statements/preview'],
+        ['POST', '/api/settings/test-connection'],
         ['POST', '/api/settings/connection'],
         ['POST', '/api/gl-rules'],
         ['DELETE', '/api/gl-rules/x'],
@@ -78,6 +87,27 @@ describe('Writes require a verified SAP B1 session in live mode', () => {
     }
   });
 
+  it('keeps the health check open and allows reads with a valid session', async () => {
+    const ctx = await live();
+    try {
+      const health = await ctx.app.inject({ method: 'GET', url: '/api/health' });
+      assert.equal(health.statusCode, 200);
+      const headers = { cookie: 'SESSION=good' };
+      for (let i = 0; i < 2; i++) {
+        const read = await ctx.app.inject({ method: 'GET', url: '/api/gl-rules', headers });
+        assert.equal(read.statusCode, 200);
+      }
+      const forged = await ctx.app.inject({
+        method: 'GET',
+        url: '/api/gl-rules',
+        headers: { cookie: 'SESSION=forged' },
+      });
+      assert.equal(forged.statusCode, 401);
+    } finally {
+      await ctx.app.close();
+    }
+  });
+
   it('accepts Web Client and Service Layer sessions and audits the real user', async () => {
     const ctx = await live();
     try {
@@ -96,8 +126,8 @@ describe('Writes require a verified SAP B1 session in live mode', () => {
     }
   });
 
-  it('allows sessionless writes only when explicitly enabled', async () => {
-    const ctx = await live({ B1_ALLOW_SESSIONLESS_WRITES: true });
+  it('allows sessionless access only when explicitly enabled', async () => {
+    const ctx = await live({ B1_ALLOW_SESSIONLESS_ACCESS: true });
     try {
       const res = await ctx.app.inject({ method: 'POST', url: '/api/gl-rules', payload: RULE });
       assert.equal(res.statusCode, 200);

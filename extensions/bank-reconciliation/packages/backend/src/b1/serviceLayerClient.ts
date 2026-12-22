@@ -183,7 +183,7 @@ function executeNodeHttpRequest(
  * Live SAP Business One Service Layer Client.
  * Supports on-premise self-signed certificates (B1_REJECT_UNAUTHORIZED_TLS=false),
  * Web Client session cookie forwarding, and technical user login for connection tests
- * (and for writes only when B1_ALLOW_SESSIONLESS_WRITES=true).
+ * (and for sessionless requests only when B1_ALLOW_SESSIONLESS_ACCESS=true).
  */
 export class LiveServiceLayerClient implements IB1ServiceLayerClient {
   private readonly baseUrl: string;
@@ -309,7 +309,7 @@ export class LiveServiceLayerClient implements IB1ServiceLayerClient {
       if (!userObj?.UserCode) throw new Error('Sessão SAP B1 inválida ou expirada.');
       return userObj.UserCode;
     }
-    if (!this.config.B1_ALLOW_SESSIONLESS_WRITES) {
+    if (!this.config.B1_ALLOW_SESSIONLESS_ACCESS) {
       throw new Error('Sessão SAP B1 não encontrada. Abra a extensão a partir do Web Client.');
     }
     await this.getAuthCookie(cookieHeader);
