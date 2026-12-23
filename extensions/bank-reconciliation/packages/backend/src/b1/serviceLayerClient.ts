@@ -189,6 +189,7 @@ export class LiveServiceLayerClient implements IB1ServiceLayerClient {
   private readonly baseUrl: string;
   private cachedTechCookie: string | null = null;
   private cachedTechCookieExpiry = 0;
+  private configuredCompanyName: string | null = null;
 
   constructor(private readonly config: AppConfig) {
     this.baseUrl = config.B1_SERVICE_LAYER_URL.replace(/\/+$/, '');
@@ -307,6 +308,7 @@ export class LiveServiceLayerClient implements IB1ServiceLayerClient {
         { method: 'POST', body: {}, cookieHeader }
       );
       if (!userObj?.UserCode) throw new Error('Sessão SAP B1 inválida ou expirada.');
+      await this.assertConfiguredCompany(cookieHeader);
       return userObj.UserCode;
     }
     if (!this.config.B1_ALLOW_SESSIONLESS_ACCESS) {
@@ -314,6 +316,31 @@ export class LiveServiceLayerClient implements IB1ServiceLayerClient {
     }
     await this.getAuthCookie(cookieHeader);
     return userHeader || this.config.B1_TECH_USER || 'b1-tech-user';
+  }
+
+  private async getCompanyName(cookieHeader?: string): Promise<string> {
+    const info = await this.slRequest<{ CompanyName?: string }>('/CompanyService_GetCompanyInfo', {
+      method: 'POST',
+      body: {},
+      cookieHeader,
+    });
+    const name = String(info?.CompanyName ?? '').trim();
+    if (!name) throw new Error('SAP B1 did not return the company of the session.');
+    return name;
+  }
+
+  /**
+   * HANA reads always use the configured company while writes go to the session's company, so both
+   * must be the same. The expected name comes from the technical user's login to B1_COMPANY_DB.
+   */
+  private async assertConfiguredCompany(cookieHeader: string): Promise<void> {
+    this.configuredCompanyName ??= await this.getCompanyName();
+    const sessionCompany = await this.getCompanyName(cookieHeader);
+    if (sessionCompany !== this.configuredCompanyName) {
+      throw new Error(
+        `A sessão SAP B1 é da empresa "${sessionCompany}", mas esta extensão está configurada para "${this.configuredCompanyName}".`
+      );
+    }
   }
 
   private async resolveBankJournalLineId(

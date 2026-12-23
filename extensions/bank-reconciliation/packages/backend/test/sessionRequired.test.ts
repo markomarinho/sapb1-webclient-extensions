@@ -8,12 +8,18 @@ import type { AppConfig } from '../src/config/env.js';
 const RULE = { name: 'Fees', direction: 'DEBIT', keywordsPattern: 'FEE', glAccountCode: '622701', glAccountName: 'Fees' };
 
 /** Fake SAP endpoint: accepts one cookie for GetCurrentUser and any technical login. */
-async function fakeSap(validCookie: string) {
+async function fakeSap(validCookie: string, otherCompanyCookie = '') {
   const server = http.createServer((req, res) => {
     if (req.url === '/b1s/v1/Login') {
       res.setHeader('set-cookie', 'B1SESSION=tech').end('{}');
-    } else if (req.url === '/b1s/v1/UsersService_GetCurrentUser' && req.headers.cookie === validCookie) {
+    } else if (
+      req.url === '/b1s/v1/UsersService_GetCurrentUser' &&
+      [validCookie, otherCompanyCookie].includes(req.headers.cookie ?? '-')
+    ) {
       res.end(JSON.stringify({ UserCode: 'maria' }));
+    } else if (req.url === '/b1s/v1/CompanyService_GetCompanyInfo') {
+      const CompanyName = req.headers.cookie === otherCompanyCookie ? 'Test Company' : 'Main Company';
+      res.end(JSON.stringify({ CompanyName }));
     } else {
       res.statusCode = 401;
       res.end('{}');
@@ -29,7 +35,7 @@ describe('The API requires a verified SAP B1 session in live mode', () => {
 
   before(async () => {
     sl = await fakeSap('B1SESSION=good');
-    webClient = await fakeSap('SESSION=good');
+    webClient = await fakeSap('SESSION=good', 'SESSION=other-company');
   });
   after(() => {
     sl.server.close();
@@ -120,6 +126,24 @@ describe('The API requires a verified SAP B1 session in live mode', () => {
         });
         assert.equal(res.statusCode, 200, cookie);
         assert.equal(ctx.repo.listAuditLogs(1)[0].b1User, 'maria');
+      }
+    } finally {
+      await ctx.app.close();
+    }
+  });
+
+  it('rejects a valid session that belongs to another company', async () => {
+    const ctx = await live();
+    try {
+      for (const method of ['GET', 'POST'] as const) {
+        const res = await ctx.app.inject({
+          method,
+          url: '/api/gl-rules',
+          headers: { cookie: 'SESSION=other-company' },
+          ...(method === 'POST' ? { payload: RULE } : {}),
+        });
+        assert.equal(res.statusCode, 401);
+        assert.match(res.json().error, /Test Company/);
       }
     } finally {
       await ctx.app.close();

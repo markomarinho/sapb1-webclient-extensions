@@ -9,8 +9,12 @@ services:
       - "127.0.0.1:4010:4010"
     env_file:
       - .env
+    environment:
+      # SAP B1 uses a self-signed certificate: trust exactly that one and keep TLS verification on
+      NODE_EXTRA_CA_CERTS: /certs/b1-service-layer.pem
     volumes:
       - recon_data:/app/extensions/bank-reconciliation/data
+      - ../delivery-to-invoice/proxy/certs/b1-service-layer.pem:/certs/b1-service-layer.pem:ro
     security_opt:
       - no-new-privileges:true
 

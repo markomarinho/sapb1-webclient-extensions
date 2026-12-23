@@ -54,6 +54,8 @@ With `B1_MODE=live`, every backend API request except `/api/health` needs a vali
 
 - **Web Client users:** the browser holds the Web Client `SESSION` cookie, which is verified through `B1_WEBCLIENT_URL/b1s/v1`. Set `B1_WEBCLIENT_URL`, and serve the backend from the same host as the Web Client so the browser sends the cookie. The shared proxy in `../delivery-to-invoice/proxy/nginx.conf` serves it at `https://<host>/recon`; open the extension once with `?apiUrl=https://<host>/recon`.
 - **Service Layer clients:** a `B1SESSION` cookie is verified directly against `B1_SERVICE_LAYER_URL`.
+- **One company:** only sessions of the company in `B1_COMPANY_DB` are accepted, because HANA reads always use that company. `B1_TECH_USER` / `B1_TECH_PASSWORD` are required to look up its name.
+- **SAP certificate:** `docker-compose.yml` trusts the self-signed certificate in `../delivery-to-invoice/proxy/certs/b1-service-layer.pem`. Replace the file and restart when SAP's certificate changes.
 - **Without a session:** `B1_ALLOW_SESSIONLESS_ACCESS=true` lets requests read and write as `B1_TECH_USER`. Use it only for local standalone use, or temporarily to repair a wrong connection setting.
 
 In mock mode there are no sessions, so do the initial connection setup before exposing the backend on the network.
