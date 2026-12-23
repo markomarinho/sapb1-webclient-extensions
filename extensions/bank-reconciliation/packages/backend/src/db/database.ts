@@ -14,7 +14,28 @@ import type {
   StatementFormat,
 } from '@b1-recon/shared';
 
+const DEMO_HOUSE_BANK_IDS = ['hb-mt940-main', 'hb-norma43-main'];
+
+/** True only when the statement certainly belongs to the account; partial numbers never count. */
+export function isSameBankAccount(parsed: ParsedBankStatement, hb: HouseBankAccount): boolean {
+  const iban = (parsed.normalizedIban ?? '').replace(/\s+/g, '').toUpperCase();
+  const hbIban = hb.iban.replace(/\s+/g, '').toUpperCase();
+  if (iban && hbIban) return iban === hbIban;
+
+  const MIN_DIGITS = 8;
+  const acct = parsed.normalizedAccountNumber.replace(/\D/g, '');
+  const hbAcct = hb.accountNumber.replace(/\D/g, '');
+  if (acct.length < MIN_DIGITS || parsed.bankCode !== hb.bankCode) return false;
+  return (
+    hbIban.includes(acct) ||
+    hbAcct.includes(acct) ||
+    (hbAcct.length >= MIN_DIGITS && acct.includes(hbAcct))
+  );
+}
+
 export class ReconciliationDatabase {
+  /** The seeded sample accounts exist only for mock mode and must never be offered against a real SAP. */
+  public includeDemoHouseBanks = true;
   public readonly db: DatabaseSync;
 
   constructor(dbFilePath: string) {
@@ -280,7 +301,10 @@ export class ReconciliationDatabase {
 
   listHouseBanks(): HouseBankAccount[] {
     const rows = this.db.prepare('SELECT * FROM house_banks ORDER BY bank_code ASC').all() as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
+    const visible = this.includeDemoHouseBanks
+      ? rows
+      : rows.filter((r) => !DEMO_HOUSE_BANK_IDS.includes(String(r.id)));
+    return visible.map((r) => ({
       id: String(r.id),
       bankCode: r.bank_code as BankCode,
       bankName: String(r.bank_name),
@@ -301,6 +325,8 @@ export class ReconciliationDatabase {
         gl_account_code, gl_account_name, currency, default_format
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
+        bank_code = excluded.bank_code,
+        bank_name = excluded.bank_name,
         account_label = excluded.account_label,
         iban = excluded.iban,
         account_number = excluded.account_number,
@@ -328,6 +354,10 @@ export class ReconciliationDatabase {
     exactAccountOnly = false
   ): HouseBankAccount | undefined {
     const banks = this.listHouseBanks();
+    const exact = banks.filter((hb) => isSameBankAccount(parsed, hb));
+    if (exact.length === 1) return exact[0];
+    if (exactAccountOnly) return undefined;
+
     const cleanTargetIban = (parsed.normalizedIban ?? '').replace(/\s+/g, '').toUpperCase();
     const cleanTargetAcct = parsed.normalizedAccountNumber.replace(/\D/g, '');
 
@@ -341,7 +371,6 @@ export class ReconciliationDatabase {
         return hb;
       }
     }
-    if (exactAccountOnly) return undefined;
     return (
       banks.find((b) => b.bankCode === parsed.bankCode) ??
       banks.find((b) => b.defaultFormat === parsed.format)

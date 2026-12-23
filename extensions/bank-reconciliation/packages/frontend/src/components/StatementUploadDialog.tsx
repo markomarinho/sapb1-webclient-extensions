@@ -295,6 +295,9 @@ export const StatementUploadDialog: React.FC<Props> = ({
                     if (val) setSelectedBankId(val);
                   }}
                 >
+                  <Option data-id="AUTO" selected={selectedBankId === 'AUTO'}>
+                    Automática (pela conta do extrato)
+                  </Option>
                   {houseBanks.map((hb) => (
                     <Option
                       key={hb.id}

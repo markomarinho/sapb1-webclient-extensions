@@ -23,7 +23,7 @@ import {
 import { StatementIngestionService } from './banks/ingestionService.js';
 import { loadConfig, type AppConfig } from './config/env.js';
 import { SecretVault } from './config/vault.js';
-import { ReconciliationDatabase } from './db/database.js';
+import { isSameBankAccount, ReconciliationDatabase } from './db/database.js';
 import { BpMatchingIndex } from './matching/bpIndex.js';
 import { ReconciliationMatchingEngine } from './matching/engine.js';
 
@@ -146,6 +146,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
     }
   }
 
+  repo.includeDemoHouseBanks = config.B1_MODE !== 'live';
   const mockHana = new MockHanaReadRepository();
   let hanaRepo: IB1ReadRepository =
     config.B1_MODE === 'live' ? new LiveHanaReadRepository(config) : mockHana;
@@ -160,6 +161,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
 
   const rebuildProviders = () => {
     verifiedReadSessions.clear();
+    repo.includeDemoHouseBanks = config.B1_MODE !== 'live';
     if (config.B1_MODE === 'live') {
       hanaRepo = new LiveHanaReadRepository(config);
       slClient = new LiveServiceLayerClient(config);
@@ -514,6 +516,9 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
 
   app.post('/api/statements/import-samples', async (req, reply) => {
     const b1User = req.b1User;
+    if (config.B1_MODE === 'live') {
+      return reply.code(400).send({ error: 'Os extratos de exemplo só estão disponíveis em modo mock.' });
+    }
 
     const candidates = [
       path.resolve(process.cwd(), 'samples'),
@@ -657,23 +662,41 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
     }
     const fields = filePart.fields as Record<string, { value?: string } | undefined>;
     const houseBankId = fields?.houseBankId?.value;
-    const bankAccountKeyOverride = fields?.bankAccountKey?.value;
     const buffer = await filePart.toBuffer();
 
     try {
       const preview = ingestion.previewStatement(buffer, filePart.filename);
       const parsed = preview.statement;
-      const houseBank =
-        (houseBankId && houseBankId !== 'AUTO'
-          ? repo.listHouseBanks().find((h) => h.id === houseBankId)
-          : undefined) ??
-        repo.findHouseBankForStatement(parsed) ??
-        preview.matchedHouseBank;
+      const isLive = config.B1_MODE === 'live';
+      let sapAccounts = repo.listHouseBanks();
+      if (isLive) {
+        // Always the accounts SAP has now, never the local copy
+        sapAccounts = await hanaRepo.getHouseBanks();
+        repo.upsertHouseBanks(sapAccounts);
+      }
 
-      const parsedKey = Number(
-        bankAccountKeyOverride || (houseBank?.id ?? '').replace(/^hb-/, '')
+      // Never guess: a wrong account would put the draft on another bank account in SAP
+      const chosenId = houseBankId && houseBankId !== 'AUTO' ? houseBankId : undefined;
+      const candidates = sapAccounts.filter((h) =>
+        chosenId ? h.id === chosenId : isSameBankAccount(parsed, h)
       );
-      const bankAccountKey = Number.isFinite(parsedKey) && parsedKey > 0 ? parsedKey : 1;
+      if (candidates.length !== 1) {
+        throw new Error(
+          `A conta do extrato (${parsed.accountIdentifier}) não corresponde a uma única conta bancária do SAP B1. Selecione a conta manualmente ou verifique o IBAN no SAP B1.`
+        );
+      }
+      const houseBank = candidates[0];
+      if (parsed.normalizedIban && houseBank.iban && !isSameBankAccount(parsed, houseBank)) {
+        throw new Error(
+          `O IBAN do extrato (${parsed.normalizedIban}) é diferente do IBAN da conta selecionada (${houseBank.iban}).`
+        );
+      }
+
+      const sapKey = Number(houseBank.id.replace(/^hb-/, ''));
+      if (isLive && !(Number.isInteger(sapKey) && sapKey > 0)) {
+        throw new Error(`Conta bancária SAP B1 inválida: ${houseBank.id}.`);
+      }
+      const bankAccountKey = Number.isInteger(sapKey) && sapKey > 0 ? sapKey : 1; // demo accounts have no key
 
       const bps = await hanaRepo.getBusinessPartners();
       const bpIndex = new BpMatchingIndex(bps);
@@ -682,7 +705,7 @@ export async function buildApp(overrides?: Partial<AppConfig>): Promise<AppConte
       const shortAccountNumber =
         cleanIban.length === 25 && cleanIban.startsWith('PT')
           ? cleanIban.slice(12, 23)
-          : houseBank?.accountNumber || parsed.normalizedAccountNumber;
+          : houseBank.accountNumber || parsed.normalizedAccountNumber;
 
       let matchedBpCount = 0;
       const enrichedRows = parsed.lines.map((line) => {

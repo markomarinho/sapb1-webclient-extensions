@@ -85,7 +85,7 @@ describe('CGD Metadata & SAP B1 Master Data BP Matching Index', () => {
 
       const mt940 = [
         ':20:100001',
-        ':25:PT50003500000001234567820',
+        ':25:PT50003506510008432190079',
         ':28C:1/1',
         ':60F:C261204EUR1000,00',
         ':61:261204C250,00N004//TRF TECHLUSITANA SISTEMAS SA',
@@ -114,7 +114,7 @@ describe('CGD Metadata & SAP B1 Master Data BP Matching Index', () => {
       assert.equal(res.statusCode, 200);
       const data = JSON.parse(res.body);
       assert.equal(data.status, 'bssDraft');
-      assert.equal(data.accountNumber, '00012345678');
+      assert.equal(data.accountNumber, '00084321900');
       assert.equal(data.totalRows, 1);
       assert.equal(data.matchedBpCount, 1);
       assert.equal(data.rows[0].bpCode, 'C10025');
